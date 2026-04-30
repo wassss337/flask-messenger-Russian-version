@@ -1,0 +1,1540 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+Ultimate Social Platform – Flask, SQLite, single-file.
+All features: auth, premium (code + stars), stars, gifts, games, bots,
+chat folders, groups, channels, communities, stickers, emoji reactions,
+theme toggle, message deletion, and many more.
+"""
+
+import re
+import os
+import sys
+import io
+import time
+import uuid
+import base64
+import pickle
+import sqlite3
+import hashlib
+import random
+import string
+import datetime
+from functools import wraps
+from werkzeug.utils import secure_filename
+from jinja2 import DictLoader
+from flask import (
+    Flask, render_template_string, request, redirect,
+    url_for, session, flash, send_from_directory, jsonify, abort, g
+)
+
+# -------------------- APP INIT --------------------
+app = Flask(__name__)
+app.secret_key = 'supersecretkey_change_in_production_ok'
+app.config['UPLOAD_FOLDER'] = 'static/uploads'
+app.config['GAME_FOLDER'] = 'static/games'
+app.config['BOT_FOLDER'] = 'bots'
+app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16 MB
+
+for folder in [app.config['UPLOAD_FOLDER'], app.config['GAME_FOLDER'], app.config['BOT_FOLDER']]:
+    os.makedirs(folder, exist_ok=True)
+
+DATABASE = 'social.db'
+
+# -------------------- DATABASE --------------------
+def get_db():
+    if 'db' not in g:
+        g.db = sqlite3.connect(DATABASE)
+        g.db.row_factory = sqlite3.Row
+        g.db.execute("PRAGMA journal_mode=WAL")
+        g.db.execute("PRAGMA foreign_keys = ON")
+    return g.db
+
+def query_db(query, args=(), one=False):
+    cur = get_db().execute(query, args)
+    rv = cur.fetchall()
+    cur.close()
+    return (rv[0] if rv else None) if one else rv
+
+def insert_db(query, args=()):
+    db = get_db()
+    cur = db.execute(query, args)
+    db.commit()
+    return cur.lastrowid
+
+def execute_db(query, args=()):
+    db = get_db()
+    db.execute(query, args)
+    db.commit()
+
+@app.teardown_appcontext
+def close_db(error):
+    if hasattr(g, 'db'):
+        g.db.close()
+
+def init_db():
+    with app.app_context():
+        db = get_db()
+        db.executescript('''
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                age INTEGER,
+                bio TEXT DEFAULT '',
+                avatar TEXT DEFAULT 'default.png',
+                premium_until TIMESTAMP DEFAULT NULL,
+                stars INTEGER DEFAULT 0,
+                is_developer BOOLEAN DEFAULT 0,
+                theme TEXT DEFAULT 'light',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS premium_codes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                code TEXT UNIQUE NOT NULL,
+                user_id INTEGER NOT NULL,
+                used BOOLEAN DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users(id)
+            );
+            CREATE TABLE IF NOT EXISTS star_codes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                code TEXT UNIQUE NOT NULL,
+                amount INTEGER NOT NULL DEFAULT 100,
+                user_id INTEGER NOT NULL,
+                used BOOLEAN DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users(id)
+            );
+            CREATE TABLE IF NOT EXISTS private_chats (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user1_id INTEGER NOT NULL,
+                user2_id INTEGER NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(user1_id, user2_id)
+            );
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                chat_type TEXT NOT NULL CHECK(chat_type IN ('private','group','channel','bot')),
+                sender_id INTEGER NOT NULL,
+                content TEXT,
+                reply_to INTEGER,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (sender_id) REFERENCES users(id)
+            );
+            CREATE TABLE IF NOT EXISTS message_reactions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                emoji TEXT NOT NULL,
+                UNIQUE(message_id, user_id, emoji),
+                FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS group_chats (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                description TEXT DEFAULT '',
+                creator_id INTEGER NOT NULL,
+                community_id INTEGER,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (creator_id) REFERENCES users(id),
+                FOREIGN KEY (community_id) REFERENCES communities(id) ON DELETE SET NULL
+            );
+            CREATE TABLE IF NOT EXISTS group_members (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                group_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                role TEXT NOT NULL DEFAULT 'member',
+                custom_role TEXT,
+                joined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(group_id, user_id),
+                FOREIGN KEY (group_id) REFERENCES group_chats(id) ON DELETE CASCADE,
+                FOREIGN KEY (user_id) REFERENCES users(id)
+            );
+            CREATE TABLE IF NOT EXISTS channel_chats (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                description TEXT DEFAULT '',
+                creator_id INTEGER NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (creator_id) REFERENCES users(id)
+            );
+            CREATE TABLE IF NOT EXISTS channel_subscribers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                UNIQUE(channel_id, user_id),
+                FOREIGN KEY (channel_id) REFERENCES channel_chats(id) ON DELETE CASCADE,
+                FOREIGN KEY (user_id) REFERENCES users(id)
+            );
+            CREATE TABLE IF NOT EXISTS communities (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                description TEXT DEFAULT '',
+                creator_id INTEGER NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (creator_id) REFERENCES users(id)
+            );
+            CREATE TABLE IF NOT EXISTS community_members (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                community_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                UNIQUE(community_id, user_id),
+                FOREIGN KEY (community_id) REFERENCES communities(id) ON DELETE CASCADE,
+                FOREIGN KEY (user_id) REFERENCES users(id)
+            );
+            CREATE TABLE IF NOT EXISTS chat_folders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users(id)
+            );
+            CREATE TABLE IF NOT EXISTS folder_chats (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                folder_id INTEGER NOT NULL,
+                chat_id INTEGER NOT NULL,
+                chat_type TEXT NOT NULL,
+                FOREIGN KEY (folder_id) REFERENCES chat_folders(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS stickers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT,
+                filename TEXT NOT NULL,
+                premium_only BOOLEAN DEFAULT 1
+            );
+            CREATE TABLE IF NOT EXISTS gifts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                price INTEGER NOT NULL,
+                image TEXT DEFAULT 'gift.png'
+            );
+            CREATE TABLE IF NOT EXISTS gift_purchases (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                gift_id INTEGER NOT NULL,
+                buyer_id INTEGER NOT NULL,
+                receiver_id INTEGER,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (gift_id) REFERENCES gifts(id),
+                FOREIGN KEY (buyer_id) REFERENCES users(id),
+                FOREIGN KEY (receiver_id) REFERENCES users(id)
+            );
+            CREATE TABLE IF NOT EXISTS game_uploads (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                description TEXT DEFAULT '',
+                filename TEXT NOT NULL,
+                developer_id INTEGER NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (developer_id) REFERENCES users(id)
+            );
+            CREATE TABLE IF NOT EXISTS bot_scripts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (owner_id) REFERENCES users(id)
+            );
+            CREATE TABLE IF NOT EXISTS bot_variables (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                bot_id INTEGER NOT NULL,
+                chat_id INTEGER NOT NULL,
+                chat_type TEXT NOT NULL,
+                variables BLOB,
+                FOREIGN KEY (bot_id) REFERENCES bot_scripts(id) ON DELETE CASCADE
+            );
+        ''')
+        # Add theme column if it doesn't exist (for existing databases)
+        try:
+            db.execute("ALTER TABLE users ADD COLUMN theme TEXT DEFAULT 'light'")
+            db.commit()
+        except:
+            pass
+
+        # Insert default stickers if not exist
+        if not query_db("SELECT * FROM stickers"):
+            stickers = [
+                ('Thumbs Up', 'thumbsup.png', 1),
+                ('Fire', 'fire.png', 1),
+                ('Heart', 'heart.png', 1),
+            ]
+            for name, fname, prem in stickers:
+                execute_db("INSERT INTO stickers (name, filename, premium_only) VALUES (?,?,?)",
+                           (name, fname, prem))
+        # Insert default gifts
+        if not query_db("SELECT * FROM gifts"):
+            gifts = [
+                ('Rose', 50, 'rose.png'),
+                ('Cake', 100, 'cake.png'),
+                ('Star', 200, 'star.png'),
+                ('Socks', 300, 'socks.png'),
+                ('Pink', 100, 'pink.png'),
+                ('Banana', 200, 'banana.png')
+            ]
+            for name, price, img in gifts:
+                execute_db("INSERT INTO gifts (name, price, image) VALUES (?,?,?)",
+                           (name, price, img))
+
+# -------------------- HELPERS --------------------
+def login_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if 'user_id' not in session:
+            flash('Please log in first.', 'warning')
+            return redirect(url_for('login'))
+        user = current_user()
+        if user is None:
+            session.clear()
+            flash('User not found, please login again.', 'danger')
+            return redirect(url_for('login'))
+        return f(*args, **kwargs)
+    return decorated
+
+def current_user():
+    if 'user_id' in session:
+        return query_db("SELECT * FROM users WHERE id=?", (session['user_id'],), one=True)
+    return None
+
+def is_premium():
+    user = current_user()
+    if user and user['premium_until']:
+        try:
+            until = datetime.datetime.fromisoformat(user['premium_until'])
+            if until > datetime.datetime.utcnow():
+                return True
+        except:
+            pass
+    return False
+
+def generate_code(length=6):
+    chars = string.ascii_uppercase + string.digits
+    return ''.join(random.choice(chars) for _ in range(length))
+
+def parse_buttons(message):
+    """Convert but{url="...", placeholder="..."} into HTML button."""
+    pattern = r'but\{url="([^"]+)",\s*placeholder="([^"]+)"\}'
+    def repl(match):
+        url = match.group(1)
+        text = match.group(2)
+        if url.startswith('user('):
+            m = re.match(r'user\(([^)]+)\)', url)
+            if m:
+                uname = m.group(1).strip('"\'')
+                return f'<a href="/chat/user/{uname}" class="msg-btn user-btn">{text}</a>'
+        if url.startswith('copy('):
+            m = re.match(r'copy\(([^)]+)\)', url)
+            if m:
+                copy_text = m.group(1).strip('"\'')
+                return f'<button class="msg-btn copy-btn" onclick="navigator.clipboard.writeText({repr(copy_text)});this.innerText=\'Copied!\';setTimeout(()=>this.innerText={repr(text)},2000)">{text}</button>'
+        if url.startswith('http'):
+            return f'<a href="{url}" target="_blank" class="msg-btn link-btn">{text}</a>'
+        return f'<a href="{url}" class="msg-btn">{text}</a>'
+    return re.sub(pattern, repl, message)
+
+# -------------------- CSS & JS --------------------
+BASE_CSS = '''
+<style>
+:root {
+    --bg: #f5f5f7;
+    --surface: #ffffff;
+    --primary: #7c3aed;
+    --primary-hover: #6d28d9;
+    --text: #1f2937;
+    --text-secondary: #6b7280;
+    --border: #e5e7eb;
+    --shadow: 0 10px 25px -5px rgba(0,0,0,0.08), 0 8px 10px -6px rgba(0,0,0,0.04);
+    --radius: 16px;
+    --font: 'Segoe UI', system-ui, -apple-system, sans-serif;
+}
+body.dark {
+    --bg: #0f172a;
+    --surface: #1e293b;
+    --text: #f1f5f9;
+    --text-secondary: #94a3b8;
+    --border: #334155;
+    --shadow: 0 10px 25px -5px rgba(0,0,0,0.5), 0 8px 10px -6px rgba(0,0,0,0.4);
+}
+* { margin:0; padding:0; box-sizing:border-box; }
+body {
+    font-family: var(--font);
+    background: var(--bg);
+    color: var(--text);
+    display: flex;
+    min-height: 100vh;
+    transition: background 0.3s, color 0.3s;
+}
+.sidebar {
+    width: 280px;
+    background: var(--surface);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    padding: 20px;
+    box-shadow: var(--shadow);
+    position: fixed;
+    height: 100vh;
+    overflow-y: auto;
+    z-index: 100;
+    transition: transform 0.3s ease;
+}
+.sidebar-header { margin-bottom: 30px; }
+.sidebar-header h2 { font-weight: 700; font-size: 1.8rem; background: linear-gradient(135deg, var(--primary), #a78bfa); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+.nav-links { list-style: none; flex:1; }
+.nav-links li a {
+    display: flex; align-items: center; gap: 12px;
+    padding: 12px 15px; border-radius: 12px; margin-bottom:5px;
+    text-decoration: none; color: var(--text); font-weight:500;
+    transition: background 0.2s, transform 0.2s;
+}
+.nav-links li a:hover { background: #f3f0ff; transform: translateX(4px); }
+.nav-links li a i { width: 20px; text-align: center; filter: invert(23%) sepia(94%) saturate(4000%) hue-rotate(260deg); }
+.profile-side { margin-top: auto; display: flex; align-items: center; gap: 12px; padding: 10px; border-radius: 12px; background: #f9fafb; }
+.profile-side img { width: 40px; height: 40px; border-radius: 50%; object-fit: cover; }
+.main-content {
+    margin-left: 280px;
+    flex:1;
+    padding: 30px;
+    transition: margin-left 0.3s;
+}
+@media (max-width: 768px) {
+    .sidebar { transform: translateX(-100%); }
+    .sidebar.open { transform: translateX(0); }
+    .main-content { margin-left:0; }
+    .mobile-toggle { display: block; }
+}
+.mobile-toggle { display: none; position: fixed; top: 15px; left: 15px; z-index: 110; background: var(--surface); border: none; box-shadow: var(--shadow); border-radius: 50%; width: 45px; height: 45px; font-size:1.5rem; cursor:pointer; }
+@media (max-width: 768px) { .mobile-toggle { display: flex; align-items: center; justify-content: center; } }
+.card {
+    background: var(--surface);
+    border-radius: var(--radius);
+    padding: 25px;
+    box-shadow: var(--shadow);
+    margin-bottom: 20px;
+    animation: fadeInUp 0.4s ease;
+    color: var(--text);
+}
+@keyframes fadeInUp {
+    from { opacity:0; transform: translateY(20px); }
+    to { opacity:1; transform: translateY(0); }
+}
+.btn {
+    display: inline-flex; align-items: center; gap:8px;
+    padding: 10px 20px; border-radius: 999px;
+    background: var(--primary); color: white; border: none;
+    font-weight: 600; cursor: pointer; transition: background 0.2s, transform 0.2s;
+    text-decoration: none;
+}
+.btn:hover { background: var(--primary-hover); transform: scale(1.02); }
+.btn-outline { background: transparent; border: 2px solid var(--primary); color: var(--primary); }
+.btn-outline:hover { background: var(--primary); color: white; }
+.input-field {
+    width: 100%; padding: 12px 15px; border-radius: 12px;
+    border: 2px solid var(--border); background: #f9fafb;
+    font-size: 1rem; transition: border-color 0.2s;
+    outline: none; color: var(--text);
+}
+.input-field:focus { border-color: var(--primary); }
+.avatar-preview { width:120px; height:120px; border-radius:50%; object-fit:cover; margin:10px auto; display:block; }
+.chat-area { display:flex; flex-direction:column; height: calc(100vh - 150px); }
+.messages-list { flex:1; overflow-y:auto; padding:10px; display:flex; flex-direction:column; gap:10px; }
+.message { max-width:70%; padding:12px 18px; border-radius:18px; position:relative; word-wrap:break-word; }
+.message.sent { align-self:flex-end; background: #ede9fe; }
+.message.received { align-self:flex-start; background: #f3f4f6; }
+.message .time { font-size:0.7em; color:var(--text-secondary); margin-top:4px; display:flex; justify-content:space-between; align-items:center; }
+.msg-btn { display:inline-block; margin-top:8px; padding:6px 14px; border-radius:20px; background:var(--primary); color:white; font-size:0.85rem; text-decoration:none; transition:0.2s; }
+.msg-btn:hover { opacity:0.9; }
+.copy-btn { background: #10b981; }
+.user-btn { background: #3b82f6; }
+.link-btn { background: #f59e0b; }
+.emoji-picker-btn { background:none; border:none; font-size:1.4rem; cursor:pointer; }
+.emoji-grid { display:flex; flex-wrap:wrap; gap:5px; max-height:150px; overflow-y:auto; padding:5px; }
+.emoji-grid span { cursor:pointer; font-size:1.4rem; }
+.folder-tabs { display:flex; gap:10px; margin-bottom:15px; flex-wrap:wrap; }
+.folder-tab { padding:8px 16px; border-radius:20px; background: var(--border); cursor:pointer; }
+.folder-tab.active { background: var(--primary); color:white; }
+.theme-toggle { background: var(--surface); border: 1px solid var(--border); border-radius: 20px; padding: 5px 12px; cursor: pointer; display: flex; align-items: center; gap: 5px; margin-left: 10px; }
+.theme-toggle:hover { opacity: 0.8; }
+.delete-msg-btn { background: none; border: none; color: #ef4444; cursor: pointer; font-size: 0.8rem; margin-left: 5px; visibility: hidden; }
+.message:hover .delete-msg-btn { visibility: visible; }
+.reaction-picker { position: relative; display: inline-block; }
+.reaction-list { display: flex; gap: 3px; flex-wrap: wrap; margin-top: 3px; }
+.reaction-list span { background: var(--border); border-radius: 10px; padding: 2px 6px; font-size: 0.8rem; cursor: default; }
+.add-reaction-btn { background: none; border: none; cursor: pointer; font-size: 0.8rem; color: var(--primary); margin-left: 5px; }
+</style>
+'''
+
+MOBILE_TOGGLE = '''
+<button class="mobile-toggle" onclick="document.querySelector('.sidebar').classList.toggle('open')">☰</button>
+'''
+
+BASE_TEMPLATE = '''
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SocialNet</title>
+    ''' + BASE_CSS + '''
+</head>
+<body class="{{ theme }}">
+    ''' + MOBILE_TOGGLE + '''
+    <aside class="sidebar">
+        <div class="sidebar-header"><h2>✦ SocialNet</h2></div>
+        <ul class="nav-links">
+            <li><a href="/chats"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M20 2H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h4v4l4-4h8c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z"/></svg> Чаты</a></li>
+            <li><a href="/group/create"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5c-1.66 0-3 1.34-3 3s1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5C6.34 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z"/></svg>Создать группу</a></li>
+            <li><a href="/channel/create"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-2 12H6.41L4 15.59V4h14v10zm-5-5V7l-5 3v2l5 3v-2.5l-3-1.5 3-1.5z"/></svg>Создать канал</a></li>
+            <li><a href="/community/create"><svg width="20" height="20" viewBox="0 0 24 24"><circle cx="7" cy="7" r="3" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="17" cy="7" r="3" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="16" r="3" fill="none" stroke="currentColor" stroke-width="2"/></svg>Создать сообщество</a></li>
+            <li><a href="/profile"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M12 12c2.76 0 5-2.24 5-5s-2.24-5-5-5-5 2.24-5 5 2.24 5 5 5zm0 2c-3.33 0-10 1.67-10 5v2h20v-2c0-3.33-6.67-5-10-5z"/></svg> Профиль</a></li>
+            <li><a href="/premium"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87L18.18 22 12 18.56 5.82 22 7 14.14l-5-4.87 6.91-1.01L12 2z"/></svg> Премиум</a></li>
+            <li><a href="/stars"><svg width="20" height="20" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/></svg> Звёзды</a></li>
+            <li><a href="/shop"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M7 18c-1.1 0-1.99.9-1.99 2S5.9 22 7 22s2-.9 2-2-.9-2-2-2zm10 0c-1.1 0-1.99.9-1.99 2s.89 2 1.99 2 2-.9 2-2-.9-2-2-2zM7.17 14.75l.03-.12.9-1.63h7.45c.75 0 1.41-.41 1.75-1.03l3.86-7.01L19.42 4h-.01l-1.1 2-2.76 5H8.53l-.13-.27L6.16 6l-.95-2-.94-2H1v2h2l3.6 7.59-1.35 2.45c-.16.28-.25.61-.25.96 0 1.1.9 2 2 2h12v-2H7.42c-.14 0-.25-.11-.25-.25z"/></svg> Магазин</a></li>
+            <li><a href="/games"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M21.58 16.09l-1.09-7.66C20.21 6.46 18.52 5 16.53 5H7.47C5.48 5 3.79 6.46 3.51 8.43l-1.09 7.66C2.2 17.63 3.39 19 4.94 19c.68 0 1.32-.27 1.8-.75L9 16l2.25 2.25c.48.48 1.12.75 1.8.75s1.32-.27 1.8-.75L15 16l2.25 2.25c.48.48 1.13.75 1.8.75 1.56 0 2.75-1.37 2.53-2.91zM12 11H9v2H7v-2H4V9h3V7h2v2h3v2z"/></svg> Игры</a></li>
+            <li><a href="/develop"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M9.4 16.6L4.8 12l4.6-4.6L8 6l-6 6 6 6 1.4-1.4zm5.2 0l4.6-4.6-4.6-4.6L16 6l6 6-6 6-1.4-1.4z"/></svg> Разработка</a></li>
+            <li><a href="/bots"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M20 9V7c0-1.1-.9-2-2-2h-3c0-1.66-1.34-3-3-3S9 3.34 9 5H6c-1.1 0-2 .9-2 2v2c-1.66 0-3 1.34-3 3s1.34 3 3 3v4c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2v-4c1.66 0 3-1.34 3-3s-1.34-3-3-3zm-2 10H6V7h12v12zm-9-6c-.83 0-1.5-.67-1.5-1.5S8.17 10 9 10s1.5.67 1.5 1.5S9.83 13 9 13zm5.5 1.5c0 .83-.67 1.5-1.5 1.5s-1.5-.67-1.5-1.5.67-1.5 1.5-1.5 1.5.67 1.5 1.5zM11 16h2v2h-2v-2z"/></svg> Боты</a></li>
+            <li><a href="/search"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0016 9.5 6.5 6.5 0 104 9.5 6.5 6.5 0 009.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg> Поиск</a></li>
+            <li><a href="/logout"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M17 7l-1.41 1.41L18.17 11H8v2h10.17l-2.58 2.58L17 17l5-5zM4 5h8V3H4c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h8v-2H4V5z"/></svg> Выход</a></li>
+        </ul>
+        <div style="display:flex; align-items:center; gap:10px; margin-top:10px;">
+            {% if user %}
+            <div class="profile-side" style="flex:1;">
+                <img src="{{ url_for('uploaded_file', filename=user.avatar) if user.avatar else url_for('static', filename='default.png') }}" alt="avatar">
+                <div><strong>{{ user.username }}</strong><br><small>⭐ {{ user.stars }}</small></div>
+            </div>
+            {% endif %}
+            <button class="theme-toggle" onclick="toggleTheme()" title="Переключить тему">
+                🌓
+            </button>
+        </div>
+    </aside>
+    <main class="main-content">
+        {% with messages = get_flashed_messages(with_categories=true) %}
+          {% if messages %}
+            {% for category, message in messages %}
+              <div class="card" style="background: {{ '#d1fae5' if category=='success' else '#fee2e2' if category=='danger' else '#ffedd5' }};">{{ message }}</div>
+            {% endfor %}
+          {% endif %}
+        {% endwith %}
+        {% block content %}{% endblock %}
+    </main>
+    <script>
+        function toggleTheme() {
+            const body = document.body;
+            const newTheme = body.classList.contains('dark') ? 'light' : 'dark';
+            fetch('/theme', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({theme: newTheme})});
+            body.classList.toggle('dark');
+        }
+        document.addEventListener('DOMContentLoaded', ()=>{
+            if('{{ theme }}' === 'dark') document.body.classList.add('dark');
+        });
+    </script>
+</body>
+</html>
+'''
+
+app.jinja_loader = DictLoader({'base': BASE_TEMPLATE})
+
+# -------------------- SPECIFIC PAGE TEMPLATES --------------------
+LOGIN_TEMPLATE = '''
+{% extends "base" %}
+{% block content %}
+<div class="card" style="max-width:400px; margin:40px auto;">
+    <h2>Вход</h2>
+    <form method="POST">
+        <input class="input-field" name="username" placeholder="Username" required><br>
+        <input class="input-field" type="password" name="password" placeholder="Пароль" required><br>
+        <button class="btn" type="submit" style="width:100%">Войти</button>
+    </form>
+    <p style="margin-top:15px">Нет аккаунта? <a href="/register">Зарегистрироваться</a></p>
+</div>
+{% endblock %}
+'''
+
+REGISTER_TEMPLATE = '''
+{% extends "base" %}
+{% block content %}
+<div class="card" style="max-width:400px; margin:40px auto;">
+    <h2>Регистрация</h2>
+    <form method="POST">
+        <input class="input-field" name="username" placeholder="Username" required><br>
+        <input class="input-field" type="password" name="password" placeholder="Пароль" required><br>
+        <input class="input-field" type="number" name="age" placeholder="Возраст" min="1"><br>
+        <textarea class="input-field" name="bio" placeholder="О себе..."></textarea><br>
+        <button class="btn" type="submit" style="width:100%">Создать</button>
+    </form>
+</div>
+{% endblock %}
+'''
+
+PROFILE_TEMPLATE = '''
+{% extends "base" %}
+{% block content %}
+<div class="card">
+    <h2>Мой профиль</h2>
+    <form method="POST" enctype="multipart/form-data">
+        <label>Аватар:</label>
+        <input type="file" name="avatar" accept="image/*"><br>
+        {% if user.avatar %}
+        <img src="{{ url_for('uploaded_file', filename=user.avatar) }}" class="avatar-preview">
+        {% endif %}
+        <input class="input-field" name="username" value="{{ user.username }}" required><br>
+        <input class="input-field" type="number" name="age" value="{{ user.age or '' }}" placeholder="Возраст"><br>
+        <textarea class="input-field" name="bio" placeholder="О себе">{{ user.bio or '' }}</textarea><br>
+        <button class="btn" type="submit">Сохранить</button>
+    </form>
+    <hr>
+    <p>Статус премиум: 
+        {% if is_premium %} 
+            <span style="color:green">Активен до {{ user.premium_until }}</span>
+        {% else %}
+            <span style="color:red">Не активен</span> 
+            <a href="/premium" class="btn-outline btn">Получить премиум</a>
+        {% endif %}
+    </p>
+    <p>Звёзды: ⭐ {{ user.stars }} <a href="/stars" class="btn-outline btn">Пополнить</a></p>
+    {% if not user.is_developer %}
+    <a href="/develop/enable" class="btn-outline btn">Включить режим разработчика</a>
+    {% else %}
+    <p style="color:var(--primary)">Режим разработчика активен</p>
+    {% endif %}
+</div>
+{% endblock %}
+'''
+
+PREMIUM_PAGE = '''
+{% extends "base" %}
+{% block content %}
+<h2>Премиум подписка</h2>
+<div class="card">
+    <h3>Получить код активации</h3>
+    <p>Нажмите кнопку, чтобы сгенерировать код в консоли сервера. Затем активируйте его ниже.</p>
+    <a href="/premium/request" class="btn">Запросить код (выведется в консоль)</a>
+</div>
+<div class="card">
+    <h3>Активировать код</h3>
+    <form method="POST" action="/premium/activate">
+        <input class="input-field" name="code" placeholder="Введите код из консоли" required>
+        <button class="btn" type="submit">Активировать</button>
+    </form>
+</div>
+<div class="card">
+    <h3>Купить премиум за звёзды</h3>
+    <p>Стоимость: 100 ⭐ за 1 месяц</p>
+    {% if user.stars >= 100 %}
+    <form method="POST" action="/premium/buy">
+        <button class="btn" type="submit">Купить за 100 звёзд</button>
+    </form>
+    {% else %}
+    <p>Недостаточно звёзд (у вас {{ user.stars }})</p>
+    {% endif %}
+</div>
+{% endblock %}
+'''
+
+STARS_PAGE = '''
+{% extends "base" %}
+{% block content %}
+<h2>Звёзды</h2>
+<div class="card">
+    <h3>Получить код пополнения</h3>
+    <a href="/stars/request" class="btn">Запросить код (выведется в консоль)</a>
+</div>
+<div class="card">
+    <h3>Активировать код</h3>
+    <form method="POST" action="/stars/activate">
+        <input class="input-field" name="code" placeholder="Введите код из консоли" required>
+        <button class="btn" type="submit">Получить звёзды</button>
+    </form>
+</div>
+{% endblock %}
+'''
+
+CHATS_TEMPLATE = '''
+{% extends "base" %}
+{% block content %}
+<h2>Чаты</h2>
+<div class="folder-tabs">
+    <button class="folder-tab active" onclick="showFolder('all')">Все</button>
+    {% for folder in folders %}
+    <button class="folder-tab" onclick="showFolder('folder_{{ folder.id }}')">{{ folder.name }}</button>
+    {% endfor %}
+    <button onclick="document.getElementById('newFolderForm').style.display='block'">+ Папка</button>
+</div>
+<div id="newFolderForm" style="display:none; margin:10px 0">
+    <form method="POST" action="/folders/create">
+        <input class="input-field" name="name" placeholder="Имя папки" required>
+        <button class="btn" type="submit">Создать</button>
+    </form>
+</div>
+<div id="chat-list">
+    {% for chat in chats %}
+    <div class="card folder-item" data-folder="{{ chat.folder_id or 'all' }}" onclick="location.href='/chat/{{ chat.chat_type }}/{{ chat.chat_id }}'">
+        <strong>{{ chat.name }}</strong>
+        <small>{{ chat.last_msg or '' }}</small>
+        <select onchange="addToFolder(this, {{ chat.chat_id }}, '{{ chat.chat_type }}')">
+            <option>В папку...</option>
+            {% for f in folders %}
+            <option value="{{ f.id }}">{{ f.name }}</option>
+            {% endfor %}
+        </select>
+    </div>
+    {% endfor %}
+</div>
+<script>
+function showFolder(folderId) {
+    document.querySelectorAll('.folder-tab').forEach(t=>t.classList.remove('active'));
+    event.target.classList.add('active');
+    document.querySelectorAll('.folder-item').forEach(el=>{
+        if(folderId=='all') el.style.display='block';
+        else el.style.display = el.dataset.folder===folderId ? 'block' : 'none';
+    });
+}
+async function addToFolder(sel, chatId, chatType) {
+    const folderId = sel.value;
+    if (!folderId) return;
+    await fetch('/folders/add', {
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({folder_id:folderId, chat_id:chatId, chat_type:chatType})
+    });
+    location.reload();
+}
+</script>
+{% endblock %}
+'''
+
+CHAT_TEMPLATE = '''
+{% extends "base" %}
+{% block content %}
+<div class="card" style="height:90vh; display:flex; flex-direction:column;">
+    <h3>
+        {{ chat.name }} <small>{{ chat_type }}</small>
+        <a href="/group/{{ chat.id }}/manage" class="btn-outline btn" style="font-size:0.8rem; margin-left:15px;">⚙️ Управление</a>
+    </h3>
+    <div class="messages-list" id="msgList">
+        {% for msg in messages %}
+        <div class="message {{ 'sent' if msg.sender_id == current_user.id else 'received' }}">
+            <div>
+                <strong>{{ msg.sender_username }}:</strong>
+                <span>{{ parse_buttons(msg.content) | safe }}</span>
+            </div>
+            <div class="time">
+                <span>{{ msg.created_at }}</span>
+                <span style="display:flex; align-items:center; gap:5px;">
+                    {% if msg.sender_id == current_user.id %}
+                    <button class="delete-msg-btn" onclick="deleteMessage({{ msg.id }})" title="Удалить">✕</button>
+                    {% endif %}
+                    <div class="reaction-picker">
+                        {% set reactions = msg.reactions or {} %}
+                        {% if reactions %}
+                        <div class="reaction-list">
+                            {% for emoji, count in reactions.items() %}
+                            <span>{{ emoji }} {{ count }}</span>
+                            {% endfor %}
+                        </div>
+                        {% endif %}
+                        <button class="add-reaction-btn" onclick="toggleReactionPicker(event, {{ msg.id }})">+</button>
+                        <div class="emoji-grid" id="reaction-grid-{{ msg.id }}" style="display:none; position:absolute; background:var(--surface); border:1px solid var(--border); padding:5px; border-radius:10px; z-index:10;">
+                            {% for emoji in ['👍','❤️','😂','😮','😢','😡'] %}
+                            <span onclick="addReaction({{ msg.id }}, '{{ emoji }}')">{{ emoji }}</span>
+                            {% endfor %}
+                        </div>
+                    </div>
+                </span>
+            </div>
+        </div>
+        {% endfor %}
+    </div>
+    <form method="POST" style="display:flex; gap:10px; padding:10px;">
+        <textarea class="input-field" name="content" placeholder="Сообщение..." style="flex:1; resize:none;" rows="2"></textarea>
+        <button class="btn" type="submit">Отправить</button>
+    </form>
+</div>
+<script>
+async function deleteMessage(msgId) {
+    if(!confirm('Удалить сообщение?')) return;
+    await fetch('/message/delete/'+msgId, {method:'POST'});
+    location.reload();
+}
+function toggleReactionPicker(e, msgId) {
+    e.stopPropagation();
+    const grid = document.getElementById('reaction-grid-'+msgId);
+    grid.style.display = grid.style.display === 'none' ? '' : 'none';
+}
+async function addReaction(msgId, emoji) {
+    await fetch('/message/react/'+msgId, {
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({emoji: emoji})
+    });
+    location.reload();
+}
+</script>
+{% endblock %}
+'''
+
+# -------------------- ROUTES --------------------
+@app.before_request
+def check_user_session():
+    if 'user_id' in session:
+        if current_user() is None:
+            session.clear()
+            flash('Session invalid, please login again.', 'warning')
+            return redirect(url_for('login'))
+
+@app.route('/')
+def index():
+    if 'user_id' in session:
+        return redirect(url_for('chats'))
+    return redirect(url_for('login'))
+
+@app.route('/register', methods=['GET','POST'])
+def register():
+    if request.method == 'POST':
+        username = request.form['username'].strip()
+        password = request.form['password']
+        age = request.form.get('age', type=int)
+        bio = request.form.get('bio','')
+        if query_db("SELECT id FROM users WHERE username=?", (username,), one=True):
+            flash('Username already exists', 'danger')
+            return redirect(url_for('register'))
+        pwhash = hashlib.sha256(password.encode()).hexdigest()
+        insert_db("INSERT INTO users (username, password_hash, age, bio) VALUES (?,?,?,?)",
+                  (username, pwhash, age, bio))
+        flash('Registration successful! Please login.', 'success')
+        return redirect(url_for('login'))
+    return render_template_string(REGISTER_TEMPLATE, user=None, theme='light')
+
+@app.route('/login', methods=['GET','POST'])
+def login():
+    if request.method == 'POST':
+        username = request.form['username'].strip()
+        password = request.form['password']
+        pwhash = hashlib.sha256(password.encode()).hexdigest()
+        user = query_db("SELECT * FROM users WHERE username=? AND password_hash=?", (username, pwhash), one=True)
+        if user:
+            session['user_id'] = user['id']
+            return redirect(url_for('chats'))
+        flash('Invalid credentials', 'danger')
+    return render_template_string(LOGIN_TEMPLATE, user=None, theme='light')
+
+@app.route('/logout')
+def logout():
+    session.clear()
+    return redirect(url_for('login'))
+
+@app.route('/theme', methods=['POST'])
+@login_required
+def set_theme():
+    data = request.get_json()
+    theme = data.get('theme','light')
+    execute_db("UPDATE users SET theme=? WHERE id=?", (theme, current_user()['id']))
+    return jsonify({'status':'ok'})
+
+@app.route('/profile', methods=['GET','POST'])
+@login_required
+def profile():
+    user = current_user()
+    if request.method == 'POST':
+        username = request.form['username'].strip()
+        age = request.form.get('age', type=int)
+        bio = request.form.get('bio','')
+        avatar_file = request.files.get('avatar')
+        avatar_filename = user['avatar']
+        if avatar_file and avatar_file.filename:
+            ext = secure_filename(avatar_file.filename).rsplit('.',1)[-1]
+            avatar_filename = f"avatar_{user['id']}_{int(time.time())}.{ext}"
+            avatar_file.save(os.path.join(app.config['UPLOAD_FOLDER'], avatar_filename))
+        execute_db("UPDATE users SET username=?, age=?, bio=?, avatar=? WHERE id=?",
+                   (username, age, bio, avatar_filename, user['id']))
+        flash('Profile updated', 'success')
+        return redirect(url_for('profile'))
+    premium_status = is_premium()
+    # Исправление: убрали .get()
+    theme = user['theme'] if user['theme'] else 'light'
+    return render_template_string(PROFILE_TEMPLATE, user=user, is_premium=premium_status, theme=theme)
+
+@app.route('/uploads/<filename>')
+def uploaded_file(filename):
+    return send_from_directory(app.config['UPLOAD_FOLDER'], filename)
+
+# -------------------- PREMIUM & STARS --------------------
+@app.route('/premium')
+@login_required
+def premium_page():
+    user = current_user()
+    theme = user['theme'] if user['theme'] else 'light'
+    return render_template_string(PREMIUM_PAGE, user=user, theme=theme)
+
+@app.route('/premium/request')
+@login_required
+def premium_request():
+    user = current_user()
+    code = generate_code()
+    insert_db("INSERT INTO premium_codes (code, user_id) VALUES (?,?)", (code, user['id']))
+    print(f"\n*** PREMIUM CODE for @{user['username']}: {code} ***\n")
+    flash('Code printed in server console. Use it to activate.', 'info')
+    return redirect(url_for('premium_page'))
+
+@app.route('/premium/activate', methods=['POST'])
+@login_required
+def premium_activate():
+    code = request.form['code'].strip()
+    user = current_user()
+    row = query_db("SELECT * FROM premium_codes WHERE code=? AND user_id=? AND used=0", (code, user['id']), one=True)
+    if row:
+        until = datetime.datetime.utcnow() + datetime.timedelta(days=30)
+        execute_db("UPDATE users SET premium_until=? WHERE id=?", (until.isoformat(), user['id']))
+        execute_db("UPDATE premium_codes SET used=1 WHERE id=?", (row['id'],))
+        flash('Premium activated for 1 month!', 'success')
+    else:
+        flash('Invalid or used code.', 'danger')
+    return redirect(url_for('premium_page'))
+
+@app.route('/premium/buy', methods=['POST'])
+@login_required
+def premium_buy():
+    user = current_user()
+    if user['stars'] < 100:
+        flash('Not enough stars', 'danger')
+        return redirect(url_for('premium_page'))
+    execute_db("UPDATE users SET stars = stars - 100 WHERE id=?", (user['id'],))
+    until = datetime.datetime.utcnow() + datetime.timedelta(days=30)
+    execute_db("UPDATE users SET premium_until=? WHERE id=?", (until.isoformat(), user['id']))
+    flash('Premium purchased for 100 stars!', 'success')
+    return redirect(url_for('premium_page'))
+
+@app.route('/stars')
+@login_required
+def stars_page():
+    user = current_user()
+    theme = user['theme'] if user['theme'] else 'light'
+    return render_template_string(STARS_PAGE, user=user, theme=theme)
+
+@app.route('/stars/request')
+@login_required
+def stars_request():
+    user = current_user()
+    code = generate_code()
+    insert_db("INSERT INTO star_codes (code, amount, user_id) VALUES (?,100,?)", (code, user['id']))
+    print(f"\n*** STAR CODE for @{user['username']}: {code} (100 stars) ***\n")
+    flash('Star code printed in console.', 'info')
+    return redirect(url_for('stars_page'))
+
+@app.route('/stars/activate', methods=['POST'])
+@login_required
+def stars_activate():
+    code = request.form['code'].strip()
+    user = current_user()
+    row = query_db("SELECT * FROM star_codes WHERE code=? AND user_id=? AND used=0", (code, user['id']), one=True)
+    if row:
+        execute_db("UPDATE users SET stars = stars + ? WHERE id=?", (row['amount'], user['id']))
+        execute_db("UPDATE star_codes SET used=1 WHERE id=?", (row['id'],))
+        flash(f"Added {row['amount']} stars!", 'success')
+    else:
+        flash('Invalid code', 'danger')
+    return redirect(url_for('stars_page'))
+
+# -------------------- SHOP --------------------
+@app.route('/shop')
+@login_required
+def shop():
+    gifts = query_db("SELECT * FROM gifts")
+    users = query_db("SELECT id, username FROM users WHERE id != ?", (current_user()['id'],))
+    theme = current_user()['theme'] if current_user()['theme'] else 'light'
+    return render_template_string('''
+    {% extends "base" %}
+    {% block content %}
+    <h2>Магазин подарков</h2>
+    <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(200px,1fr)); gap:20px;">
+    {% for gift in gifts %}
+    <div class="card" style="text-align:center">
+        <h3>{{ gift.name }}</h3>
+        <p>Цена: {{ gift.price }} ⭐</p>
+        <form method="POST" action="/shop/buy/{{ gift.id }}">
+            <select name="receiver_id" class="input-field">
+                {% for u in users %}
+                <option value="{{ u.id }}">{{ u.username }}</option>
+                {% endfor %}
+            </select>
+            <button class="btn" type="submit" {{ 'disabled' if user.stars < gift.price }}>Купить</button>
+        </form>
+    </div>
+    {% endfor %}
+    </div>
+    {% endblock %}
+    ''', user=current_user(), gifts=gifts, users=users, theme=theme)
+
+@app.route('/shop/buy/<int:gift_id>', methods=['POST'])
+@login_required
+def buy_gift(gift_id):
+    user = current_user()
+    gift = query_db("SELECT * FROM gifts WHERE id=?", (gift_id,), one=True)
+    receiver_id = request.form.get('receiver_id', type=int)
+    if not gift or user['stars'] < gift['price']:
+        flash('Not enough stars or invalid gift', 'danger')
+        return redirect(url_for('shop'))
+    execute_db("UPDATE users SET stars = stars - ? WHERE id=?", (gift['price'], user['id']))
+    insert_db("INSERT INTO gift_purchases (gift_id, buyer_id, receiver_id) VALUES (?,?,?)",
+              (gift_id, user['id'], receiver_id))
+    flash('Gift sent!', 'success')
+    return redirect(url_for('shop'))
+
+# -------------------- CHATS & FOLDERS --------------------
+@app.route('/chats')
+@login_required
+def chats():
+    user = current_user()
+    folders = query_db("SELECT * FROM chat_folders WHERE user_id=?", (user['id'],))
+    private_list = query_db('''SELECT pc.id as chat_id, 'private' as chat_type,
+                                CASE WHEN u1.id = ? THEN u2.username ELSE u1.username END as name
+                                FROM private_chats pc
+                                JOIN users u1 ON u1.id = pc.user1_id
+                                JOIN users u2 ON u2.id = pc.user2_id
+                                WHERE pc.user1_id = ? OR pc.user2_id = ?''', (user['id'], user['id'], user['id']))
+    groups = query_db('''SELECT g.id as chat_id, 'group' as chat_type, g.name
+                         FROM group_chats g JOIN group_members gm ON g.id = gm.group_id
+                         WHERE gm.user_id = ?''', (user['id'],))
+    channels = query_db('''SELECT c.id as chat_id, 'channel' as chat_type, c.name
+                           FROM channel_chats c JOIN channel_subscribers cs ON c.id = cs.channel_id
+                           WHERE cs.user_id = ?''', (user['id'],))
+    chats_raw = []
+    for row in private_list + groups + channels:
+        chats_raw.append({
+            'chat_id': row['chat_id'],
+            'chat_type': row['chat_type'],
+            'name': row['name'],
+            'folder_id': None,
+            'last_msg': ''
+        })
+    for folder in folders:
+        fchats = query_db("SELECT chat_id, chat_type FROM folder_chats WHERE folder_id=?", (folder['id'],))
+        for fc in fchats:
+            for c in chats_raw:
+                if c['chat_id'] == fc['chat_id'] and c['chat_type'] == fc['chat_type']:
+                    c['folder_id'] = folder['id']
+    theme = user['theme'] if user['theme'] else 'light'
+    return render_template_string(CHATS_TEMPLATE, user=user, chats=chats_raw, folders=folders, theme=theme)
+
+@app.route('/folders/create', methods=['POST'])
+@login_required
+def create_folder():
+    name = request.form['name']
+    insert_db("INSERT INTO chat_folders (user_id, name) VALUES (?,?)", (current_user()['id'], name))
+    return redirect(url_for('chats'))
+
+@app.route('/folders/add', methods=['POST'])
+@login_required
+def add_to_folder():
+    data = request.get_json()
+    insert_db("INSERT OR IGNORE INTO folder_chats (folder_id, chat_id, chat_type) VALUES (?,?,?)",
+              (data['folder_id'], data['chat_id'], data['chat_type']))
+    return jsonify({'status':'ok'})
+
+# -------------------- PRIVATE CHAT --------------------
+@app.route('/chat/user/<username>')
+@login_required
+def chat_by_username(username):
+    other = query_db("SELECT * FROM users WHERE username=?", (username,), one=True)
+    if not other or other['id'] == current_user()['id']:
+        abort(404)
+    u1, u2 = sorted([current_user()['id'], other['id']])
+    chat = query_db("SELECT * FROM private_chats WHERE user1_id=? AND user2_id=?", (u1, u2), one=True)
+    if not chat:
+        cid = insert_db("INSERT INTO private_chats (user1_id, user2_id) VALUES (?,?)", (u1, u2))
+        chat = query_db("SELECT * FROM private_chats WHERE id=?", (cid,), one=True)
+    return redirect(url_for('chat_view', chat_type='private', chat_id=chat['id']))
+
+@app.route('/chat/<string:chat_type>/<int:chat_id>', methods=['GET','POST'])
+@login_required
+def chat_view(chat_type, chat_id):
+    user = current_user()
+    if chat_type == 'private':
+        chat = query_db("SELECT * FROM private_chats WHERE id=?", (chat_id,), one=True)
+        if not chat or (chat['user1_id'] != user['id'] and chat['user2_id'] != user['id']):
+            abort(403)
+        name = "Private"
+        other_id = chat['user1_id'] if chat['user2_id']==user['id'] else chat['user2_id']
+        other_user = query_db("SELECT username FROM users WHERE id=?", (other_id,), one=True)
+        if other_user: name = f"@{other_user['username']}"
+    elif chat_type == 'group':
+        member = query_db("SELECT * FROM group_members WHERE group_id=? AND user_id=?", (chat_id, user['id']), one=True)
+        if not member: abort(403)
+        group = query_db("SELECT * FROM group_chats WHERE id=?", (chat_id,), one=True)
+        name = group['name']
+    elif chat_type == 'channel':
+        sub = query_db("SELECT * FROM channel_subscribers WHERE channel_id=? AND user_id=?", (chat_id, user['id']), one=True)
+        if not sub: abort(403)
+        chan = query_db("SELECT * FROM channel_chats WHERE id=?", (chat_id,), one=True)
+        name = chan['name']
+    else:
+        abort(400)
+
+    if request.method == 'POST':
+        content = request.form.get('content','').strip()
+        if content:
+            insert_db("INSERT INTO messages (chat_id, chat_type, sender_id, content) VALUES (?,?,?,?)",
+                      (chat_id, chat_type, user['id'], content))
+    messages = query_db('''SELECT m.*, u.username as sender_username FROM messages m
+                         JOIN users u ON m.sender_id = u.id
+                         WHERE m.chat_id=? AND m.chat_type=? ORDER BY m.created_at''',
+                         (chat_id, chat_type))
+    messages_with_reactions = []
+    for msg in messages:
+        reactions = query_db("SELECT emoji, COUNT(*) as count FROM message_reactions WHERE message_id=? GROUP BY emoji",
+                             (msg['id'],))
+        reaction_dict = {r['emoji']: r['count'] for r in reactions}
+        msg_dict = dict(msg)
+        msg_dict['reactions'] = reaction_dict
+        messages_with_reactions.append(msg_dict)
+    theme = user['theme'] if user['theme'] else 'light'
+    return render_template_string(CHAT_TEMPLATE,
+                                  chat={'id':chat_id, 'name':name}, chat_type=chat_type,
+                                  messages=messages_with_reactions, current_user=user, parse_buttons=parse_buttons,
+                                  user=user, theme=theme)
+
+# -------------------- MESSAGE ACTIONS --------------------
+@app.route('/message/delete/<int:msg_id>', methods=['POST'])
+@login_required
+def delete_message(msg_id):
+    msg = query_db("SELECT * FROM messages WHERE id=?", (msg_id,), one=True)
+    if not msg or msg['sender_id'] != current_user()['id']:
+        abort(403)
+    execute_db("DELETE FROM messages WHERE id=?", (msg_id,))
+    return jsonify({'status':'ok'})
+
+@app.route('/message/react/<int:msg_id>', methods=['POST'])
+@login_required
+def react_message(msg_id):
+    data = request.get_json()
+    emoji = data.get('emoji','')
+    if not emoji:
+        return jsonify({'status':'error'})
+    try:
+        insert_db("INSERT INTO message_reactions (message_id, user_id, emoji) VALUES (?,?,?)",
+                  (msg_id, current_user()['id'], emoji))
+    except:
+        execute_db("DELETE FROM message_reactions WHERE message_id=? AND user_id=? AND emoji=?",
+                   (msg_id, current_user()['id'], emoji))
+    return jsonify({'status':'ok'})
+
+# -------------------- GROUPS --------------------
+@app.route('/group/create', methods=['GET','POST'])
+@login_required
+def create_group():
+    if request.method == 'POST':
+        name = request.form['name']
+        desc = request.form.get('description','')
+        gid = insert_db("INSERT INTO group_chats (name, description, creator_id) VALUES (?,?,?)",
+                        (name, desc, current_user()['id']))
+        insert_db("INSERT INTO group_members (group_id, user_id, role) VALUES (?,?,'creator')", (gid, current_user()['id']))
+        return redirect(url_for('chat_view', chat_type='group', chat_id=gid))
+    theme = current_user()['theme'] if current_user()['theme'] else 'light'
+    return render_template_string('''
+    {% extends "base" %}
+    {% block content %}
+    <div class="card">
+        <h2>Создать группу</h2>
+        <form method="POST">
+            <input class="input-field" name="name" placeholder="Название" required><br>
+            <textarea class="input-field" name="description" placeholder="Описание"></textarea><br>
+            <button class="btn">Создать</button>
+        </form>
+    </div>
+    {% endblock %}
+    ''', user=current_user(), theme=theme)
+
+@app.route('/group/<int:group_id>/manage', methods=['GET','POST'])
+@login_required
+def manage_group(group_id):
+    user = current_user()
+    member = query_db("SELECT * FROM group_members WHERE group_id=? AND user_id=?", (group_id, user['id']), one=True)
+    if not member or member['role'] not in ('creator','admin'): abort(403)
+    group = query_db("SELECT * FROM group_chats WHERE id=?", (group_id,), one=True)
+    if request.method == 'POST':
+        action = request.form['action']
+        if action == 'add_member':
+            uname = request.form['username']
+            u = query_db("SELECT id FROM users WHERE username=?", (uname,), one=True)
+            if u:
+                insert_db("INSERT OR IGNORE INTO group_members (group_id, user_id, role) VALUES (?,?,'member')",
+                          (group_id, u['id']))
+        elif action == 'change_role':
+            uid = request.form['user_id']
+            role = request.form['role']
+            execute_db("UPDATE group_members SET role=? WHERE group_id=? AND user_id=?", (role, group_id, uid))
+        elif action == 'set_custom_role':
+            uid = request.form['user_id']
+            crole = request.form['custom_role']
+            execute_db("UPDATE group_members SET custom_role=? WHERE group_id=? AND user_id=?", (crole, group_id, uid))
+        return redirect(url_for('manage_group', group_id=group_id))
+    members = query_db('''SELECT gm.*, u.username FROM group_members gm
+                         JOIN users u ON gm.user_id = u.id WHERE gm.group_id=?''', (group_id,))
+    theme = user['theme'] if user['theme'] else 'light'
+    return render_template_string('''
+    {% extends "base" %}
+    {% block content %}
+    <div class="card">
+        <h2>Управление группой "{{ group.name }}"</h2>
+        <h3>Участники</h3>
+        <ul>
+        {% for m in members %}
+        <li>{{ m.username }} - {{ m.role }} {% if m.custom_role %}({{ m.custom_role }}){% endif %}
+            {% if member.role in ('creator','admin') and m.user_id != current_user.id %}
+            <form method="POST" style="display:inline">
+                <input type="hidden" name="user_id" value="{{ m.user_id }}">
+                <select name="role" onchange="this.form.submit()">
+                    <option value="member" {{ 'selected' if m.role=='member' }}>member</option>
+                    <option value="admin" {{ 'selected' if m.role=='admin' }}>admin</option>
+                </select>
+                <input type="hidden" name="action" value="change_role">
+            </form>
+            <form method="POST" style="display:inline">
+                <input type="hidden" name="user_id" value="{{ m.user_id }}">
+                <input class="input-field" name="custom_role" value="{{ m.custom_role or '' }}" placeholder="Custom role">
+                <button class="btn">Set</button>
+                <input type="hidden" name="action" value="set_custom_role">
+            </form>
+            {% endif %}
+        </li>
+        {% endfor %}
+        </ul>
+        <h3>Добавить участника</h3>
+        <form method="POST">
+            <input type="hidden" name="action" value="add_member">
+            <input class="input-field" name="username" placeholder="Username">
+            <button class="btn">Добавить</button>
+        </form>
+    </div>
+    {% endblock %}
+    ''', group=group, members=members, current_user=user, member=member, theme=theme)
+
+# -------------------- CHANNELS --------------------
+@app.route('/channel/create', methods=['GET','POST'])
+@login_required
+def create_channel():
+    if request.method == 'POST':
+        name = request.form['name']
+        desc = request.form.get('description','')
+        cid = insert_db("INSERT INTO channel_chats (name, description, creator_id) VALUES (?,?,?)",
+                        (name, desc, current_user()['id']))
+        insert_db("INSERT INTO channel_subscribers (channel_id, user_id) VALUES (?,?)", (cid, current_user()['id']))
+        return redirect(url_for('chat_view', chat_type='channel', chat_id=cid))
+    theme = current_user()['theme'] if current_user()['theme'] else 'light'
+    return render_template_string('''
+    {% extends "base" %}
+    {% block content %}
+    <div class="card"><h2>Создать канал</h2>
+    <form method="POST">
+        <input class="input-field" name="name" placeholder="Название"><br>
+        <textarea class="input-field" name="description" placeholder="Описание"></textarea><br>
+        <button class="btn">Создать</button>
+    </form></div>
+    {% endblock %}
+    ''', user=current_user(), theme=theme)
+
+# -------------------- COMMUNITIES --------------------
+@app.route('/community/create', methods=['GET','POST'])
+@login_required
+def create_community():
+    if request.method == 'POST':
+        name = request.form['name']
+        desc = request.form.get('description','')
+        cid = insert_db("INSERT INTO communities (name, description, creator_id) VALUES (?,?,?)",
+                        (name, desc, current_user()['id']))
+        insert_db("INSERT INTO community_members (community_id, user_id) VALUES (?,?)", (cid, current_user()['id']))
+        return redirect(url_for('community_view', community_id=cid))
+    theme = current_user()['theme'] if current_user()['theme'] else 'light'
+    return render_template_string('''
+    {% extends "base" %}
+    {% block content %}
+    <div class="card"><h2>Создать сообщество</h2>
+    <form method="POST">
+        <input class="input-field" name="name" placeholder="Название"><br>
+        <textarea class="input-field" name="description" placeholder="Описание"></textarea><br>
+        <button class="btn">Создать</button>
+    </form></div>
+    {% endblock %}
+    ''', user=current_user(), theme=theme)
+
+@app.route('/community/<int:community_id>')
+@login_required
+def community_view(community_id):
+    comm = query_db("SELECT * FROM communities WHERE id=?", (community_id,), one=True)
+    groups = query_db("SELECT * FROM group_chats WHERE community_id=?", (community_id,))
+    theme = current_user()['theme'] if current_user()['theme'] else 'light'
+    return render_template_string('''
+    {% extends "base" %}
+    {% block content %}
+    <h2>{{ comm.name }}</h2>
+    <p>{{ comm.description }}</p>
+    <div>
+        {% for g in groups %}
+        <div class="card" onclick="location.href='/chat/group/{{ g.id }}'">{{ g.name }}</div>
+        {% endfor %}
+    </div>
+    {% endblock %}
+    ''', comm=comm, groups=groups, user=current_user(), theme=theme)
+
+# -------------------- STICKERS (premium) --------------------
+@app.route('/stickers', methods=['GET','POST'])
+@login_required
+def stickers():
+    if not is_premium():
+        flash('Stickers are premium only.', 'danger')
+        return redirect(url_for('chats'))
+    if request.method == 'POST':
+        file = request.files.get('sticker')
+        if file:
+            filename = f"sticker_{int(time.time())}_{secure_filename(file.filename)}"
+            file.save(os.path.join(app.config['UPLOAD_FOLDER'], filename))
+            insert_db("INSERT INTO stickers (name, filename, premium_only) VALUES ('Custom', ?, 1)", (filename,))
+    theme = current_user()['theme'] if current_user()['theme'] else 'light'
+    return render_template_string('''
+    {% if is_premium %}
+    <form method="POST" enctype="multipart/form-data">
+        <input type="file" name="sticker" accept="image/*">
+        <button class="btn">Загрузить стикер</button>
+    </form>
+    {% endif %}
+    <div style="display:flex; gap:10px;">
+    {% for st in stickers %}
+    <img src="/static/stickers/{{ st.filename }}" width="60" onclick="sendSticker({{ st.id }})" style="cursor:pointer;">
+    {% endfor %}
+    </div>
+    ''', is_premium=is_premium(), stickers=query_db("SELECT * FROM stickers"), user=current_user(), theme=theme)
+
+# -------------------- GAMES --------------------
+@app.route('/games')
+@login_required
+def games_list():
+    games = query_db("SELECT * FROM game_uploads")
+    theme = current_user()['theme'] if current_user()['theme'] else 'light'
+    return render_template_string('''
+    {% extends "base" %}
+    {% block content %}
+    <h2>Игровая площадка</h2>
+    <div style="display:grid; grid-template-columns: repeat(auto-fill, minmax(250px,1fr)); gap:20px;">
+    {% for g in games %}
+    <div class="card">
+        <h3>{{ g.title }}</h3>
+        <p>{{ g.description }}</p>
+        <a href="/game/{{ g.id }}/play" class="btn">Играть</a>
+    </div>
+    {% endfor %}
+    </div>
+    {% endblock %}
+    ''', games=games, user=current_user(), theme=theme)
+
+@app.route('/game/<int:game_id>/play')
+@login_required
+def play_game(game_id):
+    game = query_db("SELECT * FROM game_uploads WHERE id=?", (game_id,), one=True)
+    if not game: abort(404)
+    return f'''
+    <iframe src="/static/games/{game['filename']}" width="100%" height="100%" style="border:none; min-height:500px;"></iframe>
+    '''
+
+@app.route('/develop')
+@login_required
+def develop_dashboard():
+    user = current_user()
+    if not user['is_developer']:
+        flash('Enable developer mode first', 'warning')
+        return redirect(url_for('profile'))
+    games = query_db("SELECT * FROM game_uploads WHERE developer_id=?", (user['id'],))
+    theme = user['theme'] if user['theme'] else 'light'
+    return render_template_string('''
+    {% extends "base" %}
+    {% block content %}
+    <h2>Кабинет разработчика</h2>
+    <form method="POST" enctype="multipart/form-data" action="/develop/upload">
+        <input class="input-field" name="title" placeholder="Название игры"><br>
+        <textarea class="input-field" name="description" placeholder="Описание"></textarea><br>
+        <input type="file" name="game_file" accept=".html"><br>
+        <button class="btn">Загрузить игру</button>
+    </form>
+    <h3>Мои игры</h3>
+    {% for g in games %}
+    <div class="card">{{ g.title }} <a href="/game/{{ g.id }}/play">▶</a></div>
+    {% endfor %}
+    {% endblock %}
+    ''', games=games, user=user, theme=theme)
+
+@app.route('/develop/enable')
+@login_required
+def enable_developer():
+    execute_db("UPDATE users SET is_developer=1 WHERE id=?", (current_user()['id'],))
+    flash('Developer mode enabled!', 'success')
+    return redirect(url_for('develop_dashboard'))
+
+@app.route('/develop/upload', methods=['POST'])
+@login_required
+def upload_game():
+    if not current_user()['is_developer']:
+        abort(403)
+    title = request.form['title']
+    desc = request.form['description']
+    file = request.files['game_file']
+    if file and file.filename.endswith('.html'):
+        filename = f"game_{uuid.uuid4().hex}.html"
+        file.save(os.path.join(app.config['GAME_FOLDER'], filename))
+        insert_db("INSERT INTO game_uploads (title, description, filename, developer_id) VALUES (?,?,?,?)",
+                  (title, desc, filename, current_user()['id']))
+        flash('Game uploaded!', 'success')
+    return redirect(url_for('develop_dashboard'))
+
+# -------------------- BOTS --------------------
+@app.route('/bots', methods=['GET','POST'])
+@login_required
+def bots_list():
+    user = current_user()
+    if request.method == 'POST':
+        name = request.form['name']
+        file = request.files['bot_file']
+        if file and file.filename.endswith('.py'):
+            filename = f"bot_{uuid.uuid4().hex}.py"
+            file.save(os.path.join(app.config['BOT_FOLDER'], filename))
+            insert_db("INSERT INTO bot_scripts (owner_id, name, filename) VALUES (?,?,?)",
+                      (user['id'], name, filename))
+    bots = query_db("SELECT * FROM bot_scripts WHERE owner_id=?", (user['id'],))
+    theme = user['theme'] if user['theme'] else 'light'
+    return render_template_string('''
+    {% extends "base" %}
+    {% block content %}
+    <h2>Мои боты</h2>
+    <form method="POST" enctype="multipart/form-data">
+        <input class="input-field" name="name" placeholder="Имя бота">
+        <input type="file" name="bot_file" accept=".py">
+        <button class="btn">Загрузить скрипт</button>
+    </form>
+    <div>
+    {% for b in bots %}
+    <div class="card" onclick="location.href='/bot/{{ b.id }}/chat'">{{ b.name }}</div>
+    {% endfor %}
+    </div>
+    {% endblock %}
+    ''', bots=bots, user=user, theme=theme)
+
+@app.route('/bot/<int:bot_id>/chat', methods=['GET','POST'])
+@login_required
+def bot_chat(bot_id):
+    user = current_user()
+    bot = query_db("SELECT * FROM bot_scripts WHERE id=?", (bot_id,), one=True)
+    if not bot or bot['owner_id'] != user['id']:
+        abort(403)
+    if request.method == 'POST':
+        msg = request.form.get('content','')
+        with open(os.path.join(app.config['BOT_FOLDER'], bot['filename']), 'r', encoding='utf-8') as f:
+            script = f.read()
+        var_row = query_db("SELECT variables FROM bot_variables WHERE bot_id=? AND chat_id=? AND chat_type='bot'",
+                           (bot_id, user['id']), one=True)
+        local_vars = {}
+        if var_row and var_row['variables']:
+            local_vars = pickle.loads(var_row['variables'])
+        output = []
+        sandbox_globals = {
+            '__builtins__': {},
+            'print': lambda *args, **kwargs: output.append(' '.join(str(a) for a in args)),
+            'input': lambda prompt='': msg,
+            '_sandbox_output': output,
+            'True': True, 'False': False, 'None': None,
+        }
+        sandbox_globals.update(local_vars)
+        try:
+            code = compile(script, '<bot>', 'exec')
+            exec(code, sandbox_globals)
+        except Exception as e:
+            output.append(f'Error: {e}')
+        persisted = {k:v for k,v in sandbox_globals.items() if not k.startswith('_') and k not in ('print','input','True','False','None','__builtins__')}
+        if var_row:
+            execute_db("UPDATE bot_variables SET variables=? WHERE id=?", (pickle.dumps(persisted), var_row['id']))
+        else:
+            insert_db("INSERT INTO bot_variables (bot_id, chat_id, chat_type, variables) VALUES (?,?,'bot',?)",
+                      (bot_id, user['id'], pickle.dumps(persisted)))
+        for line in output:
+            insert_db("INSERT INTO messages (chat_id, chat_type, sender_id, content) VALUES (?,'bot',?,?)",
+                      (bot_id, -bot_id, line))
+        return redirect(url_for('bot_chat', bot_id=bot_id))
+    messages = query_db("SELECT * FROM messages WHERE chat_id=? AND chat_type='bot' ORDER BY created_at", (bot_id,))
+    for m in messages:
+        m['sender_username'] = bot['name'] if m['sender_id'] < 0 else 'You'
+    theme = user['theme'] if user['theme'] else 'light'
+    return render_template_string('''
+    {% extends "base" %}
+    {% block content %}
+    <div class="card" style="height:80vh; display:flex; flex-direction:column;">
+        <h3>Бот {{ bot.name }}</h3>
+        <div class="messages-list">
+            {% for m in messages %}
+            <div class="message {{ 'sent' if m.sender_id > 0 else 'received' }}">
+                <strong>{{ m.sender_username }}:</strong> {{ parse_buttons(m.content)|safe }}
+                <div class="time">{{ m.created_at }}</div>
+            </div>
+            {% endfor %}
+        </div>
+        <form method="POST" style="display:flex; gap:10px;">
+            <input class="input-field" name="content" placeholder="Сообщение боту...">
+            <button class="btn">Send</button>
+        </form>
+    </div>
+    {% endblock %}
+    ''', bot=bot, messages=messages, parse_buttons=parse_buttons, user=user, theme=theme)
+
+# -------------------- SEARCH USERS --------------------
+@app.route('/search', methods=['GET','POST'])
+@login_required
+def search_users():
+    results = []
+    if request.method == 'POST':
+        query = request.form['query']
+        results = query_db("SELECT id, username FROM users WHERE username LIKE ?", (f'%{query}%',))
+    theme = current_user()['theme'] if current_user()['theme'] else 'light'
+    return render_template_string('''
+    {% extends "base" %}
+    {% block content %}
+    <form method="POST" class="card">
+        <input class="input-field" name="query" placeholder="Поиск по username">
+        <button class="btn">Искать</button>
+    </form>
+    {% for u in results %}
+    <div class="card">@{{ u.username }} <a href="/chat/user/{{ u.username }}" class="btn-outline btn">Написать</a></div>
+    {% endfor %}
+    {% endblock %}
+    ''', results=results, user=current_user(), theme=theme)
+
+# -------------------- ERROR HANDLING --------------------
+@app.errorhandler(404)
+def page_not_found(e):
+    return render_template_string('''
+    {% extends "base" %}
+    {% block content %}
+    <div class="card" style="text-align:center">
+        <h1>404</h1>
+        <p>Страница не найдена</p>
+        <a href="/" class="btn">На главную</a>
+    </div>
+    {% endblock %}
+    ''', user=current_user(), theme='light'), 404
+
+@app.errorhandler(403)
+def forbidden(e):
+    return render_template_string('''
+    {% extends "base" %}
+    {% block content %}
+    <div class="card" style="text-align:center">
+        <h1>403</h1>
+        <p>У вас нет прав для просмотра этой страницы.</p>
+        <a href="/chats" class="btn">Вернуться к чатам</a>
+    </div>
+    {% endblock %}
+    ''', user=current_user(), theme='light'), 403
+
+# -------------------- INIT --------------------
+if __name__ == '__main__':
+    with app.app_context():
+        init_db()
+    app.run(debug=True, port=5000, host='0.0.0.0')
